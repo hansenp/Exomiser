@@ -47,12 +47,51 @@ public class BoqaPrioritiser implements Prioritiser<BoqaPriorityResult> {
         var observedHpoIds = hpoIds.stream().map(TermId::of).collect(toUnmodifiableSet());
         PatientData patientData = new ExomiserPatientData(observedHpoIds, Collections.emptySet());
         BoqaAnalysisResult boqaAnalysisResult = BoqaPatientAnalyzer.computeBoqaResults(patientData, counter, Integer.MAX_VALUE);
-        List<BoqaResult> rescaledBoqaResults = softMaxScaledBoqaResultScores(boqaAnalysisResult.boqaResults());
+        List<BoqaResult> rescaledBoqaResults = reScaledRawLogBoqaScores(boqaAnalysisResult.boqaResults());
         logger.debug("Top 10 BOQA results:");
         rescaledBoqaResults.stream().sorted(Comparator.comparing(BoqaResult::boqaScore)).limit(10).forEach(b -> logger.debug("BOQA score: {} {} {}", b.counts().diseaseId(), b.boqaScore(), b.counts().diseaseLabel()));
         Map<String, BoqaResult> boqaResultsByDiseaseId = rescaledBoqaResults.stream()
                 .collect(toUnmodifiableMap(boqaResult -> boqaResult.counts().diseaseId(), Function.identity()));
         return genes.stream().map(prioritiseGene(boqaResultsByDiseaseId));
+    }
+
+    /**
+     * Takes a list of BOQA results and transforms the raw BOQA log scores as follows:
+     *
+     *      boqaExomiserScore_i = (boqaRawLogScore_i + abs(min(boqaRawLogScore))) / (max(boqaRawLogScore) + abs(min(boqaRawLogScore)))
+     *
+     * @param boqaResults
+     * @return reScaledBoqaResults
+     */
+    private static List<BoqaResult> reScaledRawLogBoqaScores(List<BoqaResult> boqaResults) {
+        double alpha = 1.0 / 19077/32;
+        double beta = 0.9;
+        int numBoqaResults = boqaResults.size();
+        List<BoqaResult> rankedBoqaResults = boqaResults.stream().sorted(Comparator.comparing(BoqaResult::boqaScore)).toList();
+        List<BoqaResult> rescaledBoqaResults = new ArrayList<>(numBoqaResults);
+
+        List<Double> rawLogBoqaScores = new ArrayList<>(numBoqaResults);
+        for (int i = 0; i < numBoqaResults; i++) {
+            BoqaResult boqaResult = rankedBoqaResults.get(i);
+            //boqaResult.
+            // Recompute raw log BOQA score from counts
+            int fp = boqaResult.counts().fpBoqaCount();
+            int fn = boqaResult.counts().fnBoqaCount();
+            int tp = boqaResult.counts().tpBoqaCount();
+            int tn = boqaResult.counts().tnBoqaCount();
+            double rawLogBoqaScore = fp * Math.log(alpha) + fn * Math.log(beta) + tp * Math.log(1 - beta) + tn * Math.log(1 - alpha);
+            rawLogBoqaScores.add(rawLogBoqaScore);
+        }
+        double x = Math.abs(Collections.min(rawLogBoqaScores));
+        double y = Collections.max(rawLogBoqaScores) + x;
+        for (int i = 0; i < numBoqaResults; i++) {
+            BoqaResult boqaResult = rankedBoqaResults.get(i);
+            double rawLogBoqaScore = rawLogBoqaScores.get(i);
+            double boqaExomiserScore = (rawLogBoqaScore + x) / y;
+
+            rescaledBoqaResults.add(new BoqaResult(boqaResult.counts(), boqaExomiserScore));
+        }
+        return rescaledBoqaResults;
     }
 
     /**
